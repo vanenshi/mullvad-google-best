@@ -53,3 +53,15 @@ account's country (see "Country version" at https://policies.google.com/terms).
 ## License
 
 MIT
+
+## Autotune (gateway box)
+
+`mullvad_autotune.py` runs on the box that runs the Mullvad app (for example a VM with a
+SOCKS5 proxy on `:1080`). It measures everything through the tunnel, ranks the obfuscation
+modes (LWO, Udp2Tcp, Shadowsocks) and relays, and connects the best one.
+
+```bash
+python3 mullvad_autotune.py              # tune once, connect the winner
+python3 mullvad_autotune.py --watch      # tune, then re-check every 10 min and retune when slow
+sudo python3 mullvad_autotune.py --install   # install --watch as a systemd service
+```
