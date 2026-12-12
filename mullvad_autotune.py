@@ -275,6 +275,10 @@ def main():
         return install()
     if not a.watch:
         return tune(a)
+    for _ in range(120):  # at boot the tunnel needs a moment; do not mistake that for a bad line
+        if mv("status").startswith("Connected"):
+            break
+        time.sleep(1)
     if not healthy(a):  # a healthy line is left alone, also at service start
         tune(a)
     last = time.time()
