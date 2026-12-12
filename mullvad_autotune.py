@@ -5,14 +5,24 @@ Runs ON the box that runs the Mullvad app (e.g. a VM with a SOCKS5 proxy on :108
 Everything is measured through the tunnel, the same path the proxy users take.
 
   python3 mullvad_autotune.py                 # tune once (~25 min), connect the winner
-  python3 mullvad_autotune.py --watch         # tune, then re-check every 10 min, retune when slow
+  python3 mullvad_autotune.py --watch         # check every 10 min (no reconnect), tune only when slow
   sudo python3 mullvad_autotune.py --install  # install --watch as a systemd service
 
+Gentle on a live proxy: every candidate test reconnects the one tunnel, so the proxy drops for a
+few seconds per test. To keep that small:
+  - The current setup is measured first, through the SOCKS5 port, with no reconnect. The watchdog
+    only starts a tune when that check fails, and at most one per hour.
+  - A tune tests at most --max-scan relays (default 8) after a 2-relay mode probe, not 40+.
+  - A connect that does not come up in 25 s is abandoned.
+  - The winner replaces the current setup only if it beats it by --margin (default x1.3).
+    Otherwise, and when the verification fails, the previous relay and mode are restored.
+
 Stages (each stops when the --budget minutes are spent):
-  0 mode probe : 3 known-good relays x {lwo, udp2tcp, shadowsocks}  -> ranks the modes today
-  1 relay scan : ~2 random relays per country x the 2 best modes    -> quick tests
-  2 final      : top 4 relays x 2 best modes, full tests            -> winner
-  3 verify     : connect the winner, test through the SOCKS5 proxy; on failure try the next
+  0 mode probe : 2 known-good relays x {lwo, udp2tcp, shadowsocks}  -> ranks the modes today
+  1 relay scan : --max-scan random relays (one country each) x the best mode -> quick tests
+  2 final      : top 3 relays x 2 best modes, full tests            -> winner
+  3 verify     : connect the winner, test through the SOCKS5 proxy; on failure try the next,
+                 then restore the previous setup
 
 A combo passes if: Claude API reachable (401) in >=75% of calls, Google reachable in >=50%,
 download >= --min-mbps, Google's geo is known and not a blocked country, and no captcha.
@@ -66,12 +76,19 @@ def connect(relay, mode):
     mv("relay", "set", "location", relay)
     mv("anti-censorship", "set", "mode", mode)
     mv("reconnect")
-    for _ in range(40):
+    for _ in range(25):
         time.sleep(1)
         if mv("status").startswith("Connected"):
             time.sleep(2)
             return True
     return False
+
+
+def current():
+    """(relay, mode) in use now, or None."""
+    relay = re.search(r"hostname (\S+)", mv("relay", "get"))
+    mode = re.search(r"mode:\s*(\S+)", mv("anti-censorship", "get"))
+    return (relay.group(1), mode.group(1)) if relay and mode else None
 
 
 def measure(n_claude=6, n_google=3, n_dl=1, min_mbps=2.0, proxy=None):
@@ -150,13 +167,20 @@ def tune(a):
     deadline = time.time() + a.budget * 60
     left = lambda: time.time() < deadline
     st = load()
-    orig = (mv("relay", "get"), st.get("best"))
     by = all_relays()
-    log(f"tune start: {sum(map(len, by.values()))} relays, budget {a.budget} min")
+    log(f"tune start: {sum(map(len, by.values()))} relays, budget {a.budget} min, max {a.max_scan} scanned")
+    orig = current()
+    base = measure(6, 3, 1, a.min_mbps, proxy=SOCKS)  # the live setup, no reconnect
+    log("current  " + fmt(*(orig or ("?", "?")), base))
+
+    def restore(why):
+        if orig:
+            connect(*orig)
+        log(f"RESULT: {why}; restored {orig[0] + ' ' + orig[1] if orig else 'nothing'}")
 
     # stage 0: which obfuscation mode works today?
     seeds = ([st["best"]["relay"]] if st.get("best") else []) + SEED_RELAYS
-    seeds = list(dict.fromkeys(seeds))[:3]
+    seeds = list(dict.fromkeys(seeds))[:2]
     mode_score = {m: [] for m in MODES}
     for relay in seeds:
         for mode in MODES:
@@ -167,9 +191,8 @@ def tune(a):
     log(f"mode ranking today: {ranked}; using {modes}")
 
     # stage 1: relay scan with the best modes
-    cand = []
-    for cc in COUNTRIES:
-        cand += random.sample(by.get(cc, []), min(2, len(by.get(cc, []))))
+    ccs = random.sample(COUNTRIES, min(a.max_scan, len(COUNTRIES)))
+    cand = [random.choice(by[cc]) for cc in ccs if by.get(cc)]
     cand = [c for c in dict.fromkeys(cand) if c not in seeds]
     results = []
     for relay in cand:
@@ -178,7 +201,7 @@ def tune(a):
         if r := test(relay, modes[0], False, a.min_mbps):
             results.append(r)
     pool = sorted(results, key=lambda r: -r["score"])[:3]
-    top = list(dict.fromkeys([r["relay"] for r in pool] + seeds))[:4]
+    top = list(dict.fromkeys([r["relay"] for r in pool] + seeds))[:3]
 
     # stage 2: final, more samples
     finals = []
@@ -192,19 +215,23 @@ def tune(a):
     for r in finals[:3]:
         v = test(r["relay"], r["mode"], True, a.min_mbps, proxy=SOCKS)
         if v and v["pass"]:
+            if base["pass"] and v["score"] < a.margin * base["score"]:
+                restore(f"{r['relay']} {r['mode']} (score {v['score']:.1f}) does not beat the current setup "
+                        f"(score {base['score']:.1f}) by x{a.margin}")
+                return 0
             st.update(best=dict(relay=r["relay"], mode=r["mode"], mbps=v["mbps"], score=v["score"],
                                 at=time.strftime("%F %T")), modes=ranked)
             save(st)
             log(f"RESULT: connected {r['relay']} {r['mode']} | claude {v['claude_ok']}/{v['claude_n']} "
                 f"{v['claude_med']:.2f}s | {v['mbps']:.1f} Mbps | geo {v['geo']}")
             return 0
-    if finals:
+    if finals and finals[0]["mbps"] > base["mbps"]:
         b = finals[0]
         connect(b["relay"], b["mode"])
         log(f"RESULT: nothing passed. Connected the least bad: {b['relay']} {b['mode']} ({b['mbps']:.1f} Mbps)")
         return 1
-    log("RESULT: no combo could connect")
-    return 2
+    restore("nothing passed and nothing beat the current setup" if finals else "no combo could connect")
+    return 1 if finals else 2
 
 
 def healthy(a):
@@ -241,17 +268,20 @@ def main():
     p.add_argument("--watch", action="store_true", help="after tuning, re-check every --interval min")
     p.add_argument("--interval", type=int, default=10)
     p.add_argument("--install", action="store_true", help="install --watch as a systemd service (sudo)")
+    p.add_argument("--max-scan", type=int, default=8, help="relays to scan after the mode probe (default 8)")
+    p.add_argument("--margin", type=float, default=1.3, help="a winner must beat the current score by this factor")
     a = p.parse_args()
     if a.install:
         return install()
     if not a.watch:
         return tune(a)
-    tune(a)
+    if not healthy(a):  # a healthy line is left alone, also at service start
+        tune(a)
     last = time.time()
     while True:
         time.sleep(a.interval * 60)
         degraded = not (mv("status").startswith("Connected") and healthy(a))
-        if degraded and time.time() - last > 900:  # at most one retune per 15 min
+        if degraded and time.time() - last > 3600:  # at most one retune per hour
             tune(a)
             last = time.time()
 
